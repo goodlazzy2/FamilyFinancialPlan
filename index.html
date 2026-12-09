@@ -183,6 +183,7 @@ button{border:0;background:none;cursor:pointer}
 .th{padding:12px 6px 10px;border-radius:14px;background:var(--soft);border:2px solid transparent;display:flex;flex-direction:column;align-items:center;gap:8px;font-size:12px;font-weight:700}
 .th i{width:40px;height:40px;border-radius:50%;display:block;box-shadow:0 0 0 3px var(--card),0 0 0 4px var(--line)}
 .th.on{border-color:var(--teal);background:var(--mint)}
+.sheet .x{position:absolute;top:12px;right:14px;width:34px;height:34px;border-radius:50%;background:var(--soft);font-size:14px;font-weight:800}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
@@ -239,7 +240,7 @@ const store = {
 };
 const cfg = () => { const c=store.get(); return {url:c.url||DEFAULT_API_URL, pin:c.pin||"", user:c.user||""} };
 
-const S = { tab:"home", sum:null, tx:[], loading:true, kind:"Pengeluaran", txFilter:"Semua", form:{} };
+const S = { tab:"home", sum:null, tx:[], loading:true, kind:"Pengeluaran", txFilter:"Semua", form:{}, month:todayISO().slice(0,7), raw:null, pending:[] };
 
 /* ================= TEMA ================= */
 const THEMES = [
@@ -302,19 +303,49 @@ async function api(action, data={}){
   if(writes.includes(action)){
     res = await fetch(c.url,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify(body)});
   } else {
-    res = await fetch(c.url+(c.url.includes("?")?"&":"?")+new URLSearchParams(body));
+    res = await fetch(c.url+(c.url.includes("?")?"&":"?")+new URLSearchParams({...body,_:Date.now()}));
   }
   const j = await res.json();
   if(!j.ok) throw new Error(j.error||"Gagal");
   return j.data;
 }
 
+/* ================= NORMALISASI & RINGKASAN (dihitung di aplikasi dari daftar transaksi) ================= */
+const pad2=n=>String(n).padStart(2,"0");
+function normDate(d){
+  const x=String(d??"").trim();
+  if(/^\d{4}-\d{2}-\d{2}$/.test(x)) return x;
+  const m=x.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})/);
+  if(m) return `${m[3]}-${pad2(m[2])}-${pad2(m[1])}`;
+  const t=new Date(x);
+  return isNaN(t)?x.slice(0,10):`${t.getFullYear()}-${pad2(t.getMonth()+1)}-${pad2(t.getDate())}`;
+}
+const normTx=t=>({...t,date:normDate(t.date),jenis:String(t.jenis||"").trim(),kategori:String(t.kategori||"").trim(),
+  amount:typeof t.amount==="number"?t.amount:(+String(t.amount).replace(/\D/g,"")||0)});
+const txKey=t=>[t.date,t.jenis,t.kategori,t.amount,String(t.ket||"").trim()].join("|");
+function mergePending(list){
+  const now=Date.now(), seen=new Set(list.map(txKey));
+  S.pending=S.pending.filter(p=>now-p.at<6e5&&!seen.has(txKey(p.tx)));
+  return [...S.pending.map(p=>p.tx),...list];
+}
+function computeSum(){
+  const r=S.raw||{}, key=x=>String(x).trim().toLowerCase();
+  const tx=S.tx.filter(t=>t.date.startsWith(S.month));
+  const sumOf=(j,k)=>tx.filter(t=>t.jenis===j&&key(t.kategori)===key(k)).reduce((a,t)=>a+t.amount,0);
+  const cats=(r.categories||[]).map(c=>({...c,actual:sumOf(c.jenis,c.kategori)}));
+  tx.forEach(t=>{ if(!cats.some(c=>c.jenis===t.jenis&&key(c.kategori)===key(t.kategori))) cats.push({jenis:t.jenis,kategori:t.kategori,budget:0,actual:sumOf(t.jenis,t.kategori)}); });
+  const income=tx.filter(t=>t.jenis==="Pemasukan").reduce((a,t)=>a+t.amount,0);
+  const expense=tx.filter(t=>t.jenis!=="Pemasukan").reduce((a,t)=>a+t.amount,0);
+  const targetPct=r.targetPct||0;
+  return {month:S.month,targetPct,income,expense,cashflow:income-expense,targetRp:income*targetPct,savingRatio:income?(income-expense)/income:0,categories:cats};
+}
+
 /* ================= LOAD ================= */
 async function load(silent){
   if(!silent){ S.loading=true; render(); }
   try{
-    const [sum,tx] = await Promise.all([api("summary"),api("tx",{limit:120})]);
-    S.sum=sum; S.tx=tx; S.loading=false;
+    const [sum,tx] = await Promise.all([api("summary"),api("tx",{limit:1000})]);
+    S.raw=sum; S.tx=mergePending((Array.isArray(tx)?tx:[]).map(normTx).sort((a,b)=>b.date.localeCompare(a.date))); S.sum=computeSum(); S.loading=false;
   }catch(e){ S.loading=false; toast(e.message==="Failed to fetch"?"Tidak bisa terhubung. Cek URL & internet.":e.message,true); }
   render();
 }
@@ -461,7 +492,7 @@ function vTx(){
 function fmtDate(d){
   const p=d.split("-"); if(p.length<3) return d;
   const dt=new Date(+p[0],+p[1]-1,+p[2]);
-  const diff=Math.round((new Date(todayISO())-dt)/864e5);
+  const tp=todayISO().split("-"), diff=Math.round((new Date(+tp[0],+tp[1]-1,+tp[2])-dt)/864e5);
   const hari=["Min","Sen","Sel","Rab","Kam","Jum","Sab"][dt.getDay()];
   return (diff===0?"Hari ini":diff===1?"Kemarin":hari)+", "+dt.getDate()+" "+BULAN[dt.getMonth()].slice(0,3)+" "+dt.getFullYear();
 }
@@ -487,25 +518,34 @@ function bindView(){
   const ai=$("#aiAct"); if(ai) ai.onclick=runAct;
   document.querySelectorAll(".bud input[data-k]").forEach(i=>{
     i.oninput=()=>{const n=i.value.replace(/\D/g,""); i.value=n?(+n).toLocaleString("id-ID"):""};
-    i.onchange=async()=>{ try{ await api("setBudget",{jenis:i.dataset.j,kategori:i.dataset.k,amount:+i.value.replace(/\D/g,"")}); toast("Anggaran tersimpan"); load(true);}catch(e){toast(e.message,true)} };
+    i.onchange=async()=>{ const v=+i.value.replace(/\D/g,""); try{ await api("setBudget",{jenis:i.dataset.j,kategori:i.dataset.k,amount:v}); const c=S.raw.categories.find(c=>c.jenis===i.dataset.j&&c.kategori===i.dataset.k); if(c) c.budget=v; S.sum=computeSum(); toast("Anggaran tersimpan"); }catch(e){toast(e.message,true)} };
   });
-  const t=$("#tgt"); if(t) t.onchange=async()=>{ try{ await api("setTarget",{percent:Math.min(100,+t.value||0)}); toast("Target tersimpan"); load(true);}catch(e){toast(e.message,true)} };
+  const t=$("#tgt"); if(t) t.onchange=async()=>{ try{ const pc=Math.min(100,+t.value||0); await api("setTarget",{percent:pc}); S.raw.targetPct=pc/100; S.sum=computeSum(); toast("Target tersimpan"); }catch(e){toast(e.message,true)} };
 }
 
 async function shiftMonth(d){
-  const [y,m]=S.sum.month.split("-").map(Number); const n=new Date(y,m-1+d,1);
-  const ym=n.getFullYear()+"-"+String(n.getMonth()+1).padStart(2,"0");
-  try{ await api("setMonth",{month:ym}); await load(); }catch(e){ toast(e.message,true) }
+  const [y,m]=S.month.split("-").map(Number); const n=new Date(y,m-1+d,1);
+  S.month=n.getFullYear()+"-"+pad2(n.getMonth()+1); S.sum=computeSum(); render();
+  try{ await api("setMonth",{month:S.month}); await load(true); }catch(e){}
 }
 function setTab(t){ S.tab=t; window.scrollTo(0,0); render(); }
 
 /* ================= SHEET ================= */
-function openSheet(html){ $("#sheet").innerHTML=`<div class="grab"></div>`+html; $("#sheet").classList.add("on"); $("#scrim").classList.add("on"); }
-function closeSheet(){ $("#sheet").classList.remove("on"); $("#scrim").classList.remove("on"); }
+let sheetOpen=false;
+function openSheet(html){
+  $("#sheet").innerHTML=`<div class="grab"></div><button class="x" id="sX" aria-label="Tutup">✕</button>`+html;
+  $("#sheet").classList.add("on"); $("#scrim").classList.add("on");
+  $("#sX").onclick=closeSheet;
+  if(!sheetOpen){ sheetOpen=true; try{history.pushState({sheet:1},"")}catch(e){} }
+}
+function hideSheet(){ sheetOpen=false; $("#sheet").classList.remove("on"); $("#scrim").classList.remove("on"); }
+function closeSheet(){ if(!sheetOpen) return; if(history.state&&history.state.sheet) history.back(); else hideSheet(); }
+window.addEventListener("popstate",()=>{ if(sheetOpen) hideSheet(); });
+document.addEventListener("keydown",e=>{ if(e.key==="Escape") closeSheet(); });
 $("#scrim").onclick=closeSheet;
 
 function openForm(){
-  S.form = {jenis:"Pengeluaran", kategori:"", amount:"", ket:"", date:todayISO()};
+  S.form = {jenis:"Pengeluaran", kategori:"", amount:"", ket:"", date:todayISO(), edit:null};
   drawForm(); 
 }
 function catsOf(j){
@@ -514,7 +554,7 @@ function catsOf(j){
 }
 function drawForm(focus){
   const f=S.form, out=f.jenis==="Pengeluaran";
-  openSheet(`<h3>Catat transaksi</h3>
+  openSheet(`<h3>${f.edit?"Edit transaksi":"Catat transaksi"}</h3>
   <div class="type"><button class="out ${out?"on":""}" data-j="Pengeluaran">Pengeluaran</button><button class="in ${!out?"on":""}" data-j="Pemasukan">Pemasukan</button></div>
   <label class="lbl">Jumlah</label>
   <div class="amount"><span>Rp</span><input id="fAmt" class="num" inputmode="numeric" placeholder="0" value="${f.amount?(+f.amount).toLocaleString("id-ID"):""}"></div>
@@ -523,7 +563,7 @@ function drawForm(focus){
   <div class="catgrid ${out?"out":""}">${catsOf(f.jenis).map(k=>`<button data-k="${esc(k)}" class="${f.kategori===k?"on":""}"><span>${ico(k)}</span>${esc(k)}</button>`).join("")}</div>
   <label class="lbl">Tanggal</label><input id="fDate" type="date" class="field" value="${f.date}">
   <label class="lbl">Keterangan (opsional)</label><input id="fKet" class="field" placeholder="mis. Belanja mingguan" value="${esc(f.ket)}">
-  <button class="primary" id="fSave">Simpan transaksi</button>`);
+  <button class="primary" id="fSave">${f.edit?"Simpan perubahan":"Simpan transaksi"}</button>`);
   const sh=$("#sheet");
   sh.querySelectorAll(".type [data-j]").forEach(b=>b.onclick=()=>{keep();S.form.jenis=b.dataset.j;S.form.kategori="";drawForm()});
   sh.querySelectorAll(".catgrid [data-k]").forEach(b=>b.onclick=()=>{keep();S.form.kategori=b.dataset.k;drawForm()});
@@ -539,11 +579,19 @@ async function saveTx(){
   if(!+f.amount) return toast("Isi jumlah dulu",true);
   if(!f.kategori) return toast("Pilih kategori",true);
   if(!f.date) return toast("Pilih tanggal",true);
+  const label=f.edit?"Simpan perubahan":"Simpan transaksi";
   const b=$("#fSave"); b.disabled=true; b.textContent="Menyimpan…";
+  const data={jenis:f.jenis,kategori:f.kategori,amount:+f.amount,ket:f.ket.trim(),date:f.date};
+  const old=f.edit?S.tx.find(x=>String(x.row)===String(f.edit)):null;
   try{
-    await api("addTx",{jenis:f.jenis,kategori:f.kategori,amount:+f.amount,ket:f.ket.trim(),date:f.date});
-    closeSheet(); toast("Tersimpan: "+rp(+f.amount)); await load(true);
-  }catch(e){ b.disabled=false; b.textContent="Simpan transaksi"; toast(e.message,true); }
+    if(old) await api("deleteTx",{row:old.row});
+    try{ await api("addTx",old&&old.by?{...data,user:old.by}:data); }
+    catch(e){ if(old) try{ await api("addTx",{jenis:old.jenis,kategori:old.kategori,amount:old.amount,ket:old.ket||"",date:old.date}); }catch(_){} throw e; }
+    if(old) S.tx=S.tx.filter(x=>x!==old);
+    const t=normTx({...data,row:"tmp"+Date.now(),by:(old&&old.by)||cfg().user||"Saya"});
+    S.pending.push({tx:t,at:Date.now()}); S.tx.unshift(t); S.sum=computeSum();
+    closeSheet(); toast(old?"Perubahan tersimpan":"Tersimpan: "+rp(+f.amount)); render(); await load(true);
+  }catch(e){ b.disabled=false; b.textContent=label; toast(e.message,true); if(old) load(true); }
 }
 
 function openDetail(row){
@@ -552,9 +600,16 @@ function openDetail(row){
   openSheet(`<h3>${ico(t.kategori)} ${esc(t.kategori)}</h3>
    <div class="amt num" style="font-size:32px;font-weight:800;color:var(${out?"--coral":"--teal"})">${out?"-":"+"}${rp(t.amount)}</div>
    <p class="hint" style="font-size:14px;margin-top:8px">${esc(t.jenis)} • ${fmtDate(t.date)}<br>${esc(t.ket||"Tanpa keterangan")}${t.by?"<br>Dicatat oleh "+esc(t.by):""}</p>
-   <button class="primary danger" id="dDel">Hapus transaksi</button><button class="ghost" id="dClose">Tutup</button>`);
+   ${String(t.row).startsWith("tmp")?`<p class="hint">Sedang disinkronkan dengan Google Sheet. Buka lagi sebentar lagi untuk mengedit atau menghapus.</p>`:`<button class="primary" id="dEdit">Edit transaksi</button><button class="primary danger" id="dDel">Hapus transaksi</button>`}<button class="ghost" id="dClose">Tutup</button>`);
   $("#dClose").onclick=closeSheet;
-  $("#dDel").onclick=async()=>{ try{ await api("deleteTx",{row:t.row}); closeSheet(); toast("Transaksi dihapus"); load(true);}catch(e){toast(e.message,true)} };
+  if($("#dEdit")){
+    $("#dEdit").onclick=()=>{ S.form={jenis:out?"Pengeluaran":"Pemasukan",kategori:t.kategori,amount:t.amount,ket:t.ket||"",date:t.date,edit:t.row}; drawForm(false); };
+    let sure=false;
+    $("#dDel").onclick=async(ev)=>{
+      if(!sure){ sure=true; ev.currentTarget.textContent="Tap lagi untuk konfirmasi hapus"; return; }
+      try{ await api("deleteTx",{row:t.row}); S.tx=S.tx.filter(x=>x!==t); S.sum=computeSum(); closeSheet(); toast("Transaksi dihapus"); render(); load(true);}catch(e){toast(e.message,true)}
+    };
+  }
 }
 
 function openSettings(){
